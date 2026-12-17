@@ -195,6 +195,9 @@ display still runs at its own mode; the canvas is shown centred with a black
 border around it.
 
 ```python
+import numpy as np
+from drm_display import Screen
+
 with Screen(canvas_width=1024, canvas_height=768) as screen:
     cw, ch = screen.get_canvas_size()      # (1024, 768)
     sw, sh = screen.get_screen_size()      # e.g. (1280, 800)

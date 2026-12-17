@@ -120,8 +120,10 @@ class Screen:
     def canvas_origin(self):
         """Return the (x, y) screen position of the canvas's top-left pixel.
 
-        Only meaningful while the canvas fits on the screen; a larger canvas
-        is scaled, so its pixels do not map 1:1 to screen pixels.
+        Holds for a canvas of the declared size (get_canvas_size()) that fits
+        on the screen.  show_canvas() centres whatever it is given, so an
+        array of another size lands elsewhere; a canvas larger than the
+        screen is scaled, so its pixels do not map 1:1 to screen pixels.
         """
         return ((self.screen_width  - self.canvas_width)  // 2,
                 (self.screen_height - self.canvas_height) // 2)
@@ -130,10 +132,11 @@ class Screen:
         """Show a frame drawn at canvas size, centred on the screen.
 
         A BGRA uint8 canvas that fits on the screen is copied 1:1 into the
-        middle of a reused full-screen frame; the border stays black.  Any
-        other input (other channel order, larger than the screen, or not the
-        declared canvas size) goes through show_image(), which converts,
-        scales down if needed, and centres.
+        middle of a reused full-screen frame; the border stays black.  The
+        array is centred by its own size, which is the declared canvas size
+        when the caller draws at get_canvas_size().  Any other input (other
+        channel order, or larger than the screen) goes through show_image(),
+        which converts, scales down if needed, and centres the same way.
         """
         h, w = canvas.shape[:2]
         if (fmt.upper() == "BGRA" and canvas.ndim == 3 and canvas.shape[2] == 4

@@ -1,21 +1,18 @@
 # Maintainer-only: build & publish drm-display to PyPI.
 #
-# Deliberately NOT part of the main Makefile.  That one is consumer-facing --
-# it compiles libdrm_display.so on the user's machine.  Nothing here concerns
-# anyone installing the package.
+# Nothing here concerns anyone installing the package.
 #
-#   make -f Makefile.publish check         - build sdist and sanity-check it
+#   make -f Makefile.publish check         - build sdist + wheel and sanity-check
 #   make -f Makefile.publish publish-test  - upload to TestPyPI
 #   make -f Makefile.publish publish       - upload to PyPI
 #   make -f Makefile.publish clean         - remove build artifacts
 #   make -f Makefile.publish info          - show package name + version
 #
-# SDIST ONLY -- no wheel.  drm-display compiles a C library against libdrm at
-# build time, so a wheel built here is valid only for this machine's arch.  A
-# py3-none-any wheel containing an aarch64 .so is what shipped in 0.1.6: pip
-# preferred it over the sdist on every platform and DRMDisplay then failed with
-# an unreadable ELF error.  Publishing only the sdist makes pip compile at
-# install time, which is the honest behaviour for this package.
+# Pure Python: DRMDisplay reaches the system libdrm through ctypes, so the
+# sdist and a py3-none-any wheel are both valid on every architecture.  Up to
+# 0.1.10 a C helper was compiled at install time, and 0.1.6 shipped a wheel
+# with an aarch64 .so in it that broke every other platform.  `check` makes
+# sure no compiled object ever sneaks back into either artifact.
 
 # An interpreter that actually has `build` and `twine`: a local venv first,
 # then the stack venv, then system python3.  These are dev tools, so where
@@ -34,20 +31,20 @@ TOOLS = @$(PY) -c "import build, twine" 2>/dev/null || { \
 
 build: clean
 	$(TOOLS)
-	$(PY) -m build --sdist
+	$(PY) -m build
 
-# twine check covers metadata/README rendering.  The tar check is specific to
-# this package: package-data globs *.so, so a stale compiled library can be
-# swept into the sdist and shipped as if it were source.
+# twine check covers metadata/README rendering.  The rest guards the
+# "pure Python" promise: one universal wheel, no compiled objects inside.
 check: build
 	$(PY) -m twine check dist/*
-	@if tar tzf dist/*.tar.gz | grep -q '\.so$$'; then \
-	  echo; echo "REFUSING: a compiled .so is inside the sdist:"; \
-	  tar tzf dist/*.tar.gz | grep '\.so$$' | sed 's/^/  /'; \
-	  echo "An sdist must carry source only -- the .so is built at install time."; \
+	@ls dist/*-py3-none-any.whl >/dev/null 2>&1 || { \
+	  echo "REFUSING: no py3-none-any wheel in dist/:"; ls dist/; exit 1; }
+	@if { tar tzf dist/*.tar.gz; unzip -Z1 dist/*.whl; } | grep -qE '\.(so|c|o)$$'; then \
+	  echo; echo "REFUSING: compiled or C source files in the artifacts:"; \
+	  { tar tzf dist/*.tar.gz; unzip -Z1 dist/*.whl; } | grep -E '\.(so|c|o)$$' | sed 's/^/  /'; \
 	  exit 1; \
 	fi
-	@echo "sdist contains no compiled objects."
+	@echo "sdist + universal wheel, no compiled objects."
 
 publish-test: check
 	$(PY) -m twine upload --repository testpypi dist/*

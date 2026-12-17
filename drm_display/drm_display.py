@@ -1,8 +1,8 @@
 import ctypes
+import ctypes.util
+import mmap
 import os
-import platform
 import numpy as np
-import time
 
 DRM_DISPLAY_MODE_LEN = 32
 
@@ -82,148 +82,141 @@ class drmModeCrtc(ctypes.Structure):
         ("gamma_size", ctypes.c_int),
     ]
 
-class FramebufferInfo(ctypes.Structure):
-    _fields_ = [("fb_id", ctypes.c_uint32),
-                ("handle", ctypes.c_uint32),
-                ("pitch", ctypes.c_uint32),
-                ("size", ctypes.c_uint32),
-                ("width", ctypes.c_uint32),
-                ("height", ctypes.c_uint32)]
+# -- kernel ioctl structs (include/uapi/drm/drm_mode.h) ----------------------
+# Older libdrm releases have no dumb-buffer wrappers, so these
+# go through drmIoctl.  Sizes are fixed by the kernel ABI: 32, 16 and 4 bytes.
 
-_BUILD_HINT = (
-    "Build it with:  make            (needs libdrm-dev / libdrm-devel and gcc)\n"
-    "or reinstall from source:  pip install --no-binary drm-display drm-display"
+class _CreateDumb(ctypes.Structure):
+    _fields_ = [("height", ctypes.c_uint32), ("width", ctypes.c_uint32),
+                ("bpp", ctypes.c_uint32), ("flags", ctypes.c_uint32),
+                ("handle", ctypes.c_uint32), ("pitch", ctypes.c_uint32),
+                ("size", ctypes.c_uint64)]
+
+class _MapDumb(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32), ("pad", ctypes.c_uint32),
+                ("offset", ctypes.c_uint64)]
+
+class _DestroyDumb(ctypes.Structure):
+    _fields_ = [("handle", ctypes.c_uint32)]
+
+
+def _IOWR(nr, struct):
+    # Generic Linux _IOC encoding: dir(2) | size(14) | type(8) | nr(8).
+    # Valid on x86, x86_64, arm, aarch64 and riscv; mips, powerpc, sparc and
+    # alpha encode the direction bits differently and are not supported.
+    return (3 << 30) | (ctypes.sizeof(struct) << 16) | (ord('d') << 8) | nr
+
+DRM_IOCTL_MODE_CREATE_DUMB  = _IOWR(0xB2, _CreateDumb)
+DRM_IOCTL_MODE_MAP_DUMB     = _IOWR(0xB3, _MapDumb)
+DRM_IOCTL_MODE_DESTROY_DUMB = _IOWR(0xB4, _DestroyDumb)
+
+DRM_MODE_CONNECTED = 1
+
+
+_LIBDRM_HINT = (
+    "Install the libdrm runtime: libdrm2 (Debian/Ubuntu/Raspberry Pi OS) "
+    "or libdrm (Fedora/Arch).\n"
+    "FBDisplay and DBDisplay do not need it and still work."
 )
 
 
-def _load_library():
-    """Load libdrm_display.so, or explain why it could not be loaded.
+def _load_libdrm():
+    """Load the system libdrm and declare the calls DRMDisplay makes."""
+    names = ["libdrm.so.2", "libdrm.so"]
+    found = ctypes.util.find_library("drm")
+    if found:
+        names.append(found)
+    lib = None
+    for name in names:
+        try:
+            lib = ctypes.CDLL(name, use_errno=True)
+            break
+        except OSError:
+            continue
+    if lib is None:
+        raise RuntimeError(f"libdrm could not be loaded.\n{_LIBDRM_HINT}")
 
-    ctypes raises a bare OSError here, and its message ("cannot open shared
-    object file", "wrong ELF class") rarely points at the actual problem --
-    which is nearly always that the library was never compiled, or was
-    compiled for a different architecture than the one now running.
-    """
-    lib_path = os.path.join(os.path.dirname(__file__), "libdrm_display.so")
+    P = ctypes.POINTER
+    u32 = ctypes.c_uint32
+    sigs = {
+        "drmIoctl":              (ctypes.c_int, [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p]),
+        "drmModeGetResources":   (P(drmModeRes), [ctypes.c_int]),
+        "drmModeFreeResources":  (None, [P(drmModeRes)]),
+        "drmModeGetConnector":   (P(drmModeConnector), [ctypes.c_int, u32]),
+        "drmModeFreeConnector":  (None, [P(drmModeConnector)]),
+        "drmModeGetEncoder":     (P(drmModeEncoder), [ctypes.c_int, u32]),
+        "drmModeFreeEncoder":    (None, [P(drmModeEncoder)]),
+        "drmModeGetCrtc":        (P(drmModeCrtc), [ctypes.c_int, u32]),
+        "drmModeFreeCrtc":       (None, [P(drmModeCrtc)]),
+        "drmModeAddFB":          (ctypes.c_int, [ctypes.c_int, u32, u32, ctypes.c_uint8,
+                                                 ctypes.c_uint8, u32, u32, P(u32)]),
+        "drmModeRmFB":           (ctypes.c_int, [ctypes.c_int, u32]),
+        "drmModeSetCrtc":        (ctypes.c_int, [ctypes.c_int, u32, u32, u32, u32,
+                                                 P(u32), ctypes.c_int, P(drmModeModeInfo)]),
+        "drmModeDirtyFB":        (ctypes.c_int, [ctypes.c_int, u32, ctypes.c_void_p, u32]),
+    }
+    for fn, (restype, argtypes) in sigs.items():
+        f = getattr(lib, fn)
+        f.restype = restype
+        f.argtypes = argtypes
+    return lib
 
-    if not os.path.exists(lib_path):
-        raise RuntimeError(
-            f"libdrm_display.so is missing from {os.path.dirname(__file__)}.\n"
-            f"{_BUILD_HINT}\n"
-            "FBDisplay and DBDisplay do not need it and still work."
-        )
 
-    try:
-        return ctypes.CDLL(lib_path)
-    except OSError as exc:
-        raise RuntimeError(
-            f"libdrm_display.so could not be loaded ({exc}).\n"
-            f"It is most likely compiled for a different architecture than "
-            f"{platform.machine()}; rebuilding it here will fix that.\n"
-            f"{_BUILD_HINT}\n"
-            "FBDisplay and DBDisplay do not need it and still work."
-        ) from exc
+def _os_error(what):
+    e = ctypes.get_errno()
+    return RuntimeError(f"{what}: {os.strerror(e)} (errno {e})")
 
 
 class DRMDisplay:
+    """Show RGBA numpy frames on a DRM/KMS output.
+
+    Talks to the system libdrm through ctypes; nothing is compiled at install
+    time.  The framebuffer is a kernel "dumb" buffer, mapped once into this
+    process: frames are copied into it with a numpy slice assignment.
+    """
+
     def __init__(self, device="/dev/dri/card0", width=None, height=None):
-        self.lib = _load_library()
+        self.fd = -1
+        self.res = self.conn = self.enc = self.crtc = None
+        self.fb_id = 0
+        self.handle = 0
+        self._mm = None
+        self._fb = None
 
-        self.lib.open_device.argtypes = [ctypes.c_char_p]
-        self.lib.open_device.restype = ctypes.c_int
+        self.lib = _load_libdrm()
 
-        self.lib.create_framebuffer.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32]
-        self.lib.create_framebuffer.restype = FramebufferInfo
-
-        self.lib.send_to_fb.argtypes = [
-            ctypes.c_int,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(ctypes.c_uint8),
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_uint32
-        ]
-        self.lib.send_to_fb.restype = None
-
-        self.lib.dirty_fb.argtypes = [ctypes.c_int, ctypes.c_uint32]
-        self.lib.dirty_fb.restype  = None
-
-        self.lib.set_crtc_with_mode.argtypes = [
-            ctypes.c_int,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.POINTER(drmModeModeInfo),
-        ]
-        self.lib.set_crtc_with_mode.restype = ctypes.c_int
-
-        self.lib.get_connector.argtypes = [ctypes.c_int, ctypes.POINTER(drmModeRes)]
-        self.lib.get_connector.restype = ctypes.POINTER(drmModeConnector)
-
-        self.lib.get_encoder.argtypes = [ctypes.c_int, ctypes.POINTER(drmModeConnector)]
-        self.lib.get_encoder.restype = ctypes.POINTER(drmModeEncoder)
-
-        self.lib.get_crtc.argtypes = [ctypes.c_int, ctypes.POINTER(drmModeEncoder)]
-        self.lib.get_crtc.restype = ctypes.POINTER(drmModeCrtc)
-
-        self.lib.get_resources.argtypes = [ctypes.c_int]
-        self.lib.get_resources.restype = ctypes.POINTER(drmModeRes)
-
-        self.lib.free_resources.argtypes = [ctypes.POINTER(drmModeRes)]
-        self.lib.free_resources.restype = None
-
-        self.lib.free_connector.argtypes = [ctypes.POINTER(drmModeConnector)]
-        self.lib.free_connector.restype = None
-
-        self.lib.free_encoder.argtypes = [ctypes.POINTER(drmModeEncoder)]
-        self.lib.free_encoder.restype = None
-
-        self.lib.free_crtc.argtypes = [ctypes.POINTER(drmModeCrtc)]
-        self.lib.free_crtc.restype = None
-
-        self.lib.destroy_framebuffer.argtypes = [ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32]
-        self.lib.destroy_framebuffer.restype = None
-
-        self.lib.restore_crtc.argtypes = [
-            ctypes.c_int,
-            ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_uint32, ctypes.c_uint32,
-            ctypes.c_uint32,
-            ctypes.c_int,
-            ctypes.POINTER(drmModeModeInfo),
-        ]
-        self.lib.restore_crtc.restype = None
-
-        self.lib.close_device.argtypes = [ctypes.c_int]
-        self.lib.close_device.restype = None
-
-        self.fd = self.lib.open_device(device.encode('utf-8'))
-        if self.fd < 0:
-            raise RuntimeError("Failed to open device")
+        try:
+            self.fd = os.open(device, os.O_RDWR | os.O_CLOEXEC)
+        except OSError as exc:
+            raise RuntimeError(f"Failed to open device {device}: {exc.strerror}") from exc
         print("Opened DRM device:", device)
 
-        self.res = self.lib.get_resources(self.fd)
+        self.res = self.lib.drmModeGetResources(self.fd)
         if not self.res:
             self.res = None
             self.cleanup()
             raise RuntimeError("Failed to get DRM resources")
 
-        self.conn = self.lib.get_connector(self.fd, self.res)
+        res = self.res.contents
+        for i in range(res.count_connectors):
+            c = self.lib.drmModeGetConnector(self.fd, res.connector_id_ptr[i])
+            if not c:
+                continue
+            if c.contents.connection == DRM_MODE_CONNECTED:
+                self.conn = c
+                break
+            self.lib.drmModeFreeConnector(c)
         if not self.conn:
-            self.conn = None
             self.cleanup()
             raise RuntimeError("No connected connector found")
 
-        self.enc = self.lib.get_encoder(self.fd, self.conn)
+        self.enc = self.lib.drmModeGetEncoder(self.fd, self.conn.contents.encoder_id)
         if not self.enc:
             self.enc = None
             self.cleanup()
             raise RuntimeError("Failed to get encoder")
 
-        self.crtc = self.lib.get_crtc(self.fd, self.enc)
+        self.crtc = self.lib.drmModeGetCrtc(self.fd, self.enc.contents.crtc_id)
         if not self.crtc:
             self.crtc = None
             self.cleanup()
@@ -297,25 +290,48 @@ class DRMDisplay:
         self._mode = selected_mode  # keep alive for ctypes pointer
 
         # -- framebuffer + CRTC -----------------------------------------------
-        self.fb_info = self.lib.create_framebuffer(self.fd, width, height)
-        if not self.fb_info.fb_id:
+        try:
+            self._create_framebuffer(width, height)
+        except RuntimeError:
             self.cleanup()
-            raise RuntimeError("Failed to create framebuffer")
-
-        self.screen_width  = self.fb_info.width
-        self.screen_height = self.fb_info.height
+            raise
         print(f"Framebuffer: {self.screen_width}x{self.screen_height}")
 
-        mode_ptr = ctypes.pointer(self._mode)
-        if self.lib.set_crtc_with_mode(
-            self.fd,
-            self.crtc.contents.crtc_id,
-            self.fb_info.fb_id,
-            conn.connector_id,
-            mode_ptr,
+        conn_id = ctypes.c_uint32(conn.connector_id)
+        if self.lib.drmModeSetCrtc(
+            self.fd, self.crtc.contents.crtc_id, self.fb_id, 0, 0,
+            ctypes.byref(conn_id), 1, ctypes.byref(self._mode),
         ) != 0:
+            err = _os_error("Failed to set CRTC")
             self.cleanup()
-            raise RuntimeError("Failed to set CRTC")
+            raise err
+
+    def _create_framebuffer(self, width, height):
+        create = _CreateDumb(width=width, height=height, bpp=32)
+        if self.lib.drmIoctl(self.fd, DRM_IOCTL_MODE_CREATE_DUMB, ctypes.byref(create)) != 0:
+            raise _os_error("DRM_IOCTL_MODE_CREATE_DUMB")
+        self.handle = create.handle
+        self.pitch = create.pitch
+        self.size = create.size
+        self.screen_width = create.width
+        self.screen_height = create.height
+
+        fb_id = ctypes.c_uint32(0)
+        if self.lib.drmModeAddFB(self.fd, create.width, create.height, 24, 32,
+                                 create.pitch, create.handle, ctypes.byref(fb_id)) != 0:
+            raise _os_error("drmModeAddFB")
+        self.fb_id = fb_id.value
+
+        map_req = _MapDumb(handle=create.handle)
+        if self.lib.drmIoctl(self.fd, DRM_IOCTL_MODE_MAP_DUMB, ctypes.byref(map_req)) != 0:
+            raise _os_error("DRM_IOCTL_MODE_MAP_DUMB")
+        self._mm = mmap.mmap(self.fd, create.size, mmap.MAP_SHARED,
+                             mmap.PROT_READ | mmap.PROT_WRITE, offset=map_req.offset)
+        # A (H, W, 4) view onto the mapped buffer; rows are `pitch` bytes apart,
+        # which can be wider than width * 4.
+        self._fb = np.ndarray((create.height, create.width, 4), dtype=np.uint8,
+                              buffer=self._mm, strides=(create.pitch, 4, 1))
+        self._fb[:] = 0
 
     @staticmethod
     def _validate_frame(data, name="frame"):
@@ -325,18 +341,20 @@ class DRMDisplay:
             raise ValueError(f"{name} must be shape (H, W, 4), got {data.shape}")
         if data.dtype != np.uint8:
             raise ValueError(f"{name} must be dtype uint8, got {data.dtype}")
-        if not data.flags['C_CONTIGUOUS']:
-            raise ValueError(f"{name} must be C-contiguous; call np.ascontiguousarray() first")
 
     def clear(self):
-        blank = np.zeros((self.screen_height, self.screen_width, 4), dtype=np.uint8)
-        self.send_full_image(blank)
+        self._fb[:] = 0
+        self.lib.drmModeDirtyFB(self.fd, self.fb_id, None, 0)
 
     def send_full_image(self, data):
         self._validate_frame(data)
-        data_ptr = data.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-        self.lib.send_to_fb(self.fd, self.fb_info.handle, self.fb_info.size, data_ptr, self.fb_info.width, self.fb_info.height, 0, 0, self.fb_info.pitch)
-        self.lib.dirty_fb(self.fd, self.fb_info.fb_id)
+        if data.shape[:2] != self._fb.shape[:2]:
+            raise ValueError(
+                f"frame is {data.shape[1]}x{data.shape[0]}, "
+                f"screen is {self.screen_width}x{self.screen_height}"
+            )
+        self._fb[:] = data
+        self.lib.drmModeDirtyFB(self.fd, self.fb_id, None, 0)
 
     def send_partial_image(self, data, x, y):
         self._validate_frame(data, "partial frame")
@@ -346,49 +364,56 @@ class DRMDisplay:
                 f"partial image [{x}:{x+width}, {y}:{y+height}] out of bounds "
                 f"for screen {self.screen_width}x{self.screen_height}"
             )
-        data_ptr = data.ctypes.data_as(ctypes.POINTER(ctypes.c_uint8))
-        self.lib.send_to_fb(self.fd, self.fb_info.handle, self.fb_info.size, data_ptr, width, height, x, y, self.fb_info.pitch)
-        self.lib.dirty_fb(self.fd, self.fb_info.fb_id)
+        self._fb[y:y + height, x:x + width] = data
+        self.lib.drmModeDirtyFB(self.fd, self.fb_id, None, 0)
 
     def cleanup(self):
         fd = getattr(self, 'fd', -1)
         if fd < 0:
             return
+        lib = self.lib
 
         # 1. Restore the CRTC to what it was before we took over
-        if hasattr(self, 'crtc') and self.crtc and hasattr(self, 'conn') and self.conn:
+        if self.crtc and self.conn:
             old = self.crtc.contents
-            cid = self.conn.contents.connector_id
-            self.lib.restore_crtc(
-                fd,
-                old.crtc_id, old.buffer_id,
-                old.x, old.y,
-                cid,
-                old.mode_valid,
-                ctypes.pointer(old.mode),
-            )
+            if old.mode_valid:
+                cid = ctypes.c_uint32(self.conn.contents.connector_id)
+                lib.drmModeSetCrtc(fd, old.crtc_id, old.buffer_id, old.x, old.y,
+                                   ctypes.byref(cid), 1, ctypes.byref(old.mode))
+            else:
+                lib.drmModeSetCrtc(fd, old.crtc_id, 0, 0, 0, None, 0, None)
 
-        # 2. Remove the framebuffer object and destroy the dumb buffer
-        if hasattr(self, 'fb_info') and self.fb_info.fb_id:
-            self.lib.destroy_framebuffer(fd, self.fb_info.fb_id, self.fb_info.handle)
-            self.fb_info.fb_id = 0
+        # 2. Unmap.  The numpy view holds an export on the mmap, so drop it first.
+        self._fb = None
+        if self._mm is not None:
+            self._mm.close()
+            self._mm = None
 
-        # 3. Free libdrm mode objects
-        if hasattr(self, 'crtc') and self.crtc:
-            self.lib.free_crtc(self.crtc)
+        # 3. Remove the framebuffer object and destroy the dumb buffer
+        if self.fb_id:
+            lib.drmModeRmFB(fd, self.fb_id)
+            self.fb_id = 0
+        if self.handle:
+            lib.drmIoctl(fd, DRM_IOCTL_MODE_DESTROY_DUMB,
+                         ctypes.byref(_DestroyDumb(handle=self.handle)))
+            self.handle = 0
+
+        # 4. Free libdrm mode objects
+        if self.crtc:
+            lib.drmModeFreeCrtc(self.crtc)
             self.crtc = None
-        if hasattr(self, 'enc') and self.enc:
-            self.lib.free_encoder(self.enc)
+        if self.enc:
+            lib.drmModeFreeEncoder(self.enc)
             self.enc = None
-        if hasattr(self, 'conn') and self.conn:
-            self.lib.free_connector(self.conn)
+        if self.conn:
+            lib.drmModeFreeConnector(self.conn)
             self.conn = None
-        if hasattr(self, 'res') and self.res:
-            self.lib.free_resources(self.res)
+        if self.res:
+            lib.drmModeFreeResources(self.res)
             self.res = None
 
-        # 4. Close the device FD last
-        self.lib.close_device(fd)
+        # 5. Close the device FD last
+        os.close(fd)
         self.fd = -1
 
     def close(self):
@@ -398,15 +423,10 @@ class DRMDisplay:
         self.cleanup()
 
 if __name__ == "__main__":
-    drm_display = DRMDisplay(device="/dev/dri/card0", width=1024, height=600)
+    drm_display = DRMDisplay(device="/dev/dri/card0")
     print("DRM Display initialized successfully")
 
-    # Create a test image (red screen)
-    test_image = np.zeros((600, 1024, 4), dtype=np.uint8)
-    test_image[:, :, 0] = 255  # Red channel
-
-    # Send the full image to the display
-    print(f"set up image to send {test_image.shape}")
+    test_image = np.zeros((drm_display.screen_height, drm_display.screen_width, 4), dtype=np.uint8)
+    test_image[:, :, 2] = 255  # XRGB8888 little-endian: byte 2 is red
     drm_display.send_full_image(test_image)
     print("Sent full image to display")
-

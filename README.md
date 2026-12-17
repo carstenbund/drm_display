@@ -134,39 +134,31 @@ to DRM.
 pip install drm-display
 ```
 
-`pip install` automatically compiles the small C helper (`drm_display.c`) for
-the DRM backend using your system's `libdrm`.  If `gcc` or `libdrm` is absent
-the package still installs — `FBDisplay` and `DBDisplay` work without the C
-build step.
+The package is pure Python.  `DRMDisplay` calls the system `libdrm` through
+`ctypes`, so nothing is compiled at install time and the same wheel works on
+x86_64, aarch64 and armv7.  `FBDisplay` and `DBDisplay` do not need libdrm.
 
 ### Requirements for DRM backend
 
+Only the libdrm runtime library, which any system with a DRM/KMS display
+normally has already:
+
 | Distribution | Command |
 |---|---|
-| Debian / Ubuntu | `apt install gcc libdrm-dev` |
-| Fedora / RHEL | `dnf install gcc libdrm-devel` |
-| Alpine | `apk add gcc musl-dev libdrm-dev` |
-| Arch | `pacman -S gcc libdrm` |
+| Debian / Ubuntu / Raspberry Pi OS | `apt install libdrm2` |
+| Fedora / RHEL | `dnf install libdrm` |
+| Alpine | `apk add libdrm` |
+| Arch | `pacman -S libdrm` |
 
 ### Editable install from source
 
 ```bash
 git clone https://github.com/carstenbund/drm_display.git
 cd drm_display
-pip install -e .        # compiles libdrm_display.so in-place
+pip install -e .
 ```
 
-Local changes to Python files take effect immediately.
-Re-run `pip install -e .` (or `make`) after changing `drm_display.c`.
-
-### Compile the C helper manually
-
-```bash
-make                                          # auto via pkg-config
-make CFLAGS_EXTRA="-I/opt/custom/include"     # custom include path
-make CC=aarch64-linux-gnu-gcc                 # cross-compile
-make info                                     # show resolved flags
-```
+Local changes take effect immediately.
 
 ---
 
@@ -419,9 +411,15 @@ Screen()
         always succeeds
 ```
 
-The DRM backend compiles a small C helper (`drm_display.c`) that wraps
-`libdrm` ioctl calls.  The Python layer uses `ctypes` to call it — no
-Python C extension build system required, no ABI compatibility issues.
+The DRM backend calls `libdrm.so.2` directly through `ctypes`: mode-setting
+via `drmModeGetResources`/`drmModeSetCrtc` and friends, the framebuffer as a
+kernel dumb buffer created with `drmIoctl`.  The buffer is mapped once with
+`mmap` and exposed as a numpy view, so writing a frame is a slice assignment.
+No compiler, no extension module, no per-architecture build.
+
+The dumb-buffer ioctl numbers are computed with the generic Linux `_IOC`
+encoding, which covers x86, x86_64, arm, aarch64 and riscv.  MIPS, PowerPC,
+SPARC and Alpha encode ioctls differently and are not supported.
 
 ---
 
@@ -429,8 +427,8 @@ Python C extension build system required, no ABI compatibility issues.
 
 - **Python** 3.8+
 - **numpy** (installed automatically)
-- **gcc** + **libdrm-dev** — required only for `DRMDisplay`; the package
-  installs and `FBDisplay`/`DBDisplay` work without it
+- **libdrm** runtime (`libdrm.so.2`) — required only for `DRMDisplay`;
+  `FBDisplay`/`DBDisplay` work without it
 - Linux with a KMS-capable GPU for `DRMDisplay`
 - User must be in the `video` group (or run as root) to open `/dev/dri/cardN`
 
@@ -455,9 +453,9 @@ The connector likely reports zero modes (no EDID).  Pass `width=` and
 DRMDisplay("/dev/dri/card0", width=800, height=480)
 ```
 
-**`libdrm_display.so` not found**
-The C helper was not compiled.  Run `pip install -e .` (editable) or `make`
-from the repo root.  Check that `gcc` and `libdrm-dev` are installed first.
+**`libdrm could not be loaded`**
+The libdrm runtime library is missing.  Install `libdrm2` (Debian, Ubuntu,
+Raspberry Pi OS) or `libdrm` (Fedora, Alpine, Arch).
 
 **DRM device exists but all operations fail**
 A compositor (X11, Wayland) may hold the DRM master lock.
@@ -469,6 +467,13 @@ drm-list-modes    # shows which process holds master
 
 Changes:
 
+0.2.0   Pure Python: DRMDisplay calls the system libdrm through ctypes and
+        the C helper (drm_display.c / libdrm_display.so) is gone.  No gcc or
+        libdrm-dev at install time; a py3-none-any wheel is published again.
+        The framebuffer is mapped once instead of per frame.
+        send_full_image() now rejects a frame whose size differs from the
+        screen, instead of reading past the end of a smaller array.
+        Non-contiguous arrays are accepted.
 0.1.10  Packaging: the project had no author at all -- pyproject carried no
         authors field, so both Author and Author-email were empty on PyPI.
 0.1.9   Point at drm-screen for layers, compositing, and pointer input

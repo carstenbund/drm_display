@@ -18,6 +18,11 @@ Usage::
     canvas = np.zeros((screen.screen_height, screen.screen_width, 4), dtype=np.uint8)
     screen.show(canvas)
     screen.show_image(img_array)             # scales + centres any (h,w,3/4) array
+
+    # Drawing area smaller than the screen, black border around it:
+    screen = Screen(canvas_width=1024, canvas_height=768)
+    cw, ch = screen.get_canvas_size()
+    screen.show_canvas(np.zeros((ch, cw, 4), dtype=np.uint8))
 """
 
 import numpy as np
@@ -50,7 +55,16 @@ def _numpy_resize(img, new_h, new_w):
 
 
 class Screen:
-    def __init__(self, device=None, width=None, height=None):
+    def __init__(self, device=None, width=None, height=None,
+                 *, canvas_width=None, canvas_height=None):
+        """Open the first display backend that works.
+
+        *width*/*height* request a display mode (and give the size for panels
+        that report no modes).  *canvas_width*/*canvas_height* set the area the
+        caller draws into; it defaults to the full screen.  A canvas smaller
+        than the screen is shown centred with a black border, a larger one is
+        scaled down to fit -- see show_canvas().
+        """
         self.device = device
         self._req_width = width
         self._req_height = height
@@ -58,6 +72,10 @@ class Screen:
         self.screen_height = height or 1080
         self._last_image = None
         self._init_display()
+        self.canvas_width  = canvas_width  or self.screen_width
+        self.canvas_height = canvas_height or self.screen_height
+        self._frame = None          # full-screen buffer reused by show_canvas()
+        self._frame_canvas = None   # canvas (w, h) last written into it
 
     def _init_display(self):
         candidates = [
@@ -92,8 +110,47 @@ class Screen:
         self.display.clear()
 
     def get_screen_size(self):
-        """Return (width, height)."""
+        """Return the physical display (width, height)."""
         return self.screen_width, self.screen_height
+
+    def get_canvas_size(self):
+        """Return the canvas (width, height) set at construction."""
+        return self.canvas_width, self.canvas_height
+
+    def canvas_origin(self):
+        """Return the (x, y) screen position of the canvas's top-left pixel.
+
+        Only meaningful while the canvas fits on the screen; a larger canvas
+        is scaled, so its pixels do not map 1:1 to screen pixels.
+        """
+        return ((self.screen_width  - self.canvas_width)  // 2,
+                (self.screen_height - self.canvas_height) // 2)
+
+    def show_canvas(self, canvas, fmt="BGRA"):
+        """Show a frame drawn at canvas size, centred on the screen.
+
+        A BGRA uint8 canvas that fits on the screen is copied 1:1 into the
+        middle of a reused full-screen frame; the border stays black.  Any
+        other input (other channel order, larger than the screen, or not the
+        declared canvas size) goes through show_image(), which converts,
+        scales down if needed, and centres.
+        """
+        h, w = canvas.shape[:2]
+        if (fmt.upper() == "BGRA" and canvas.ndim == 3 and canvas.shape[2] == 4
+                and canvas.dtype == np.uint8
+                and w <= self.screen_width and h <= self.screen_height):
+            if self._frame is None:
+                self._frame = np.zeros((self.screen_height, self.screen_width, 4),
+                                       dtype=np.uint8)
+            x = (self.screen_width  - w) // 2
+            y = (self.screen_height - h) // 2
+            if (w, h) != self._frame_canvas:
+                self._frame[:] = 0          # size changed: old border is stale
+                self._frame_canvas = (w, h)
+            self._frame[y:y + h, x:x + w] = canvas
+            self.show(self._frame)
+        else:
+            self.show_image(canvas, fmt=fmt)
 
     def copy(self):
         """Return a copy of the last shown frame, or None if nothing shown yet."""

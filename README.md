@@ -187,6 +187,30 @@ screen = Screen(device="/dev/dri/card0", width=800, height=480)  # custom LCD, n
 screen = Screen()                                      # true auto-detect (width/height from mode)
 ```
 
+### Drawing area smaller than the screen
+
+Give `Screen` a canvas size when the program draws into a fixed area rather
+than the whole display — a painter working on a 1024×768 sheet, say.  The
+display still runs at its own mode; the canvas is shown centred with a black
+border around it.
+
+```python
+with Screen(canvas_width=1024, canvas_height=768) as screen:
+    cw, ch = screen.get_canvas_size()      # (1024, 768)
+    sw, sh = screen.get_screen_size()      # e.g. (1280, 800)
+    x0, y0 = screen.canvas_origin()        # where the canvas sits on screen
+
+    canvas = np.zeros((ch, cw, 4), dtype=np.uint8)
+    canvas[:, :, 2] = 255                  # red in BGRA
+    screen.show_canvas(canvas)
+```
+
+`show_canvas()` copies a BGRA canvas 1:1 into the screen; it never scales
+up.  A canvas larger than the screen, or one in another channel order
+(`fmt="RGB"` etc.), goes through `show_image()` and is converted and scaled
+down to fit.  Without `canvas_width`/`canvas_height` the canvas is the whole
+screen, and `width`/`height` keep their meaning: they pick the display mode.
+
 ### Displaying an image array
 
 `show_image()` accepts any `(H, W, 3|4)` uint8 NumPy array.  Specify the
@@ -467,6 +491,10 @@ drm-list-modes    # shows which process holds master
 
 Changes:
 
+0.3.0   Screen canvas: canvas_width/canvas_height, get_canvas_size(),
+        canvas_origin() and show_canvas() for a drawing area smaller than
+        the screen, shown centred with a black border.  Additive: existing
+        Screen(width=, height=) calls are unchanged.
 0.2.0   Pure Python: DRMDisplay calls the system libdrm through ctypes and
         the C helper (drm_display.c / libdrm_display.so) is gone.  No gcc or
         libdrm-dev at install time; a py3-none-any wheel is published again.
